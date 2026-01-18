@@ -1,6 +1,7 @@
 # boxviz
 
 PNGのチャンク構造、AVIF/HEIF（ISOBMFF）のボックス構造をツリー表示する簡易ツールです。
+Python標準ライブラリのみで動作します。
 
 ## 使い方
 
@@ -34,3 +35,7 @@ python boxviz.py --json output
 python boxviz.py --dump-items --item-preview 64
 python boxviz.py --input-dir samples --json result.json
 ```
+
+## ライセンス
+
+MIT License
