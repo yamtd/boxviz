@@ -21,6 +21,9 @@ python boxviz.py
 - `--json` : 解析結果をJSONで出力
   - 1ファイルのみのときは、ファイルパスを指定できます（例: `--json output.json`）
   - 複数ファイルのときは、ディレクトリを指定してください（例: `--json output`）
+- `--dump-items` : `iloc` を辿ってアイテムの先頭データを表示（Exif/XMP判定用）
+- `--item-preview` : 先頭プレビューのバイト数（既定: `32`）
+  - EXIFに `UserComment` がある場合は、文字列として表示します
 
 ## 例
 
@@ -28,5 +31,6 @@ python boxviz.py
 python boxviz.py --input-dir input --max-depth 4
 python boxviz.py --output-dir output
 python boxviz.py --json output
+python boxviz.py --dump-items --item-preview 64
 python boxviz.py --input-dir samples --json result.json
 ```
