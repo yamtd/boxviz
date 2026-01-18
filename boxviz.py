@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import BinaryIO, List, Optional, Tuple, Dict
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
+JPEG_SOI = b"\xff\xd8"
 
 # ISO BMFF "full boxes" (have version+flags right after header)
 FULL_BOXES = {
@@ -49,6 +50,153 @@ def read_exact(f: BinaryIO, n: int) -> bytes:
     if len(b) != n:
         raise EOFError("Unexpected EOF")
     return b
+
+# ---------------- JPEG ----------------
+
+JPEG_MARKERS = {
+    0xFFD8: "SOI",
+    0xFFD9: "EOI",
+    0xFFDA: "SOS",
+    0xFFDB: "DQT",
+    0xFFC0: "SOF0",
+    0xFFC1: "SOF1",
+    0xFFC2: "SOF2",
+    0xFFC4: "DHT",
+    0xFFDD: "DRI",
+    0xFFFE: "COM",
+}
+
+JPEG_STANDALONE = {
+    0xFFD8,  # SOI
+    0xFFD9,  # EOI
+    0xFF01,  # TEM
+    0xFFD0, 0xFFD1, 0xFFD2, 0xFFD3, 0xFFD4, 0xFFD5, 0xFFD6, 0xFFD7,  # RST
+}
+
+def jpeg_marker_name(marker: int) -> str:
+    if 0xFFE0 <= marker <= 0xFFEF:
+        return f"APP{marker - 0xFFE0}"
+    return JPEG_MARKERS.get(marker, f"MARKER_{marker:04X}")
+
+def parse_jpeg(path: Path) -> Node:
+    size = os.path.getsize(path)
+    with path.open("rb") as f:
+        sig = read_exact(f, 2)
+        if sig != JPEG_SOI:
+            raise ValueError("Not a JPEG (SOI mismatch)")
+
+        root = Node(
+            kind="jpeg",
+            type="JPEG",
+            offset=0,
+            size=size,
+            data_size=size,
+            info={},
+            children=[]
+        )
+
+        pos = 2
+        while pos < size:
+            f.seek(pos)
+            b = f.read(1)
+            if not b:
+                break
+            if b != b"\xff":
+                pos += 1
+                continue
+            marker_byte = f.read(1)
+            while marker_byte == b"\xff":
+                marker_byte = f.read(1)
+            if not marker_byte:
+                break
+            if marker_byte == b"\x00":
+                pos += 2
+                continue
+            marker = 0xFF00 | marker_byte[0]
+            off = f.tell() - 2
+
+            if marker in JPEG_STANDALONE:
+                node = Node(
+                    kind="jpeg_segment",
+                    type=jpeg_marker_name(marker),
+                    offset=off,
+                    size=2,
+                    data_size=0,
+                    info={},
+                    children=[]
+                )
+                root.children.append(node)
+                pos = off + 2
+                if marker == 0xFFD9:
+                    break
+                continue
+
+            length_bytes = read_exact(f, 2)
+            length = int.from_bytes(length_bytes, "big")
+            data_size = max(0, length - 2)
+            data = read_exact(f, data_size) if data_size else b""
+            info: Dict[str, object] = {}
+
+            if marker == 0xFFFE:
+                try:
+                    info["comment"] = safe_text_preview(data.decode("latin-1", errors="ignore"), None)
+                except Exception:
+                    pass
+            if marker == 0xFFE1:
+                if data.startswith(b"Exif\x00\x00"):
+                    user_comment = decode_exif_user_comment(data)
+                    if user_comment:
+                        info["exif_user_comment"] = safe_text_preview(user_comment, None)
+                elif data.startswith(b"http://ns.adobe.com/xap/1.0/\x00"):
+                    xmp = data.split(b"\x00", 1)[-1]
+                    info["xmp"] = safe_text_preview(xmp.decode("utf-8", errors="ignore"), None)
+            if marker == 0xFFE2 and data.startswith(b"ICC_PROFILE\x00"):
+                info["icc_profile"] = True
+
+            node = Node(
+                kind="jpeg_segment",
+                type=jpeg_marker_name(marker),
+                offset=off,
+                size=2 + length,
+                data_size=data_size,
+                info=info,
+                children=[]
+            )
+            root.children.append(node)
+            pos = off + 2 + length
+
+            if marker == 0xFFDA:
+                scan_start = pos
+                while pos < size:
+                    f.seek(pos)
+                    b = f.read(1)
+                    if not b:
+                        pos = size
+                        break
+                    if b == b"\xff":
+                        next_b = f.read(1)
+                        if not next_b:
+                            pos = size
+                            break
+                        if next_b in (b"\x00", b"\xff"):
+                            pos += 2
+                            continue
+                        pos = f.tell() - 2
+                        break
+                    pos += 1
+                scan_len = max(0, pos - scan_start)
+                if scan_len:
+                    root.children.append(Node(
+                        kind="jpeg_segment",
+                        type="SCAN",
+                        offset=scan_start,
+                        size=scan_len,
+                        data_size=scan_len,
+                        info={},
+                        children=[]
+                    ))
+
+        return root
 
 # ---------------- PNG ----------------
 
@@ -325,6 +473,16 @@ def render_tree(node: Node, indent: str = "", is_last: bool = True) -> str:
         txt = node.info.get("text")
         if isinstance(txt, dict):
             extra += f"  text:{txt.get('key')}={txt.get('preview')}"
+    elif node.kind == "jpeg_segment":
+        comment = node.info.get("comment")
+        if isinstance(comment, str) and comment:
+            extra += f"  comment:{comment}"
+        xmp = node.info.get("xmp")
+        if isinstance(xmp, str) and xmp:
+            extra += f"  xmp:{xmp}"
+        exif_uc = node.info.get("exif_user_comment")
+        if isinstance(exif_uc, str) and exif_uc:
+            extra += f"  exif_user_comment:{exif_uc}"
     elif node.kind == "bmff_box":
         fb = node.info.get("fullbox")
         if isinstance(fb, dict):
@@ -548,7 +706,7 @@ def main() -> int:
         print("Input folder not found:", input_dir)
         return 2
 
-    allowed_exts = {".png", ".avif", ".heic", ".heif"}
+    allowed_exts = {".png", ".avif", ".heic", ".heif", ".jpg", ".jpeg"}
     files = sorted([
         p for p in input_dir.iterdir()
         if p.is_file() and p.suffix.lower() in allowed_exts
@@ -584,6 +742,8 @@ def main() -> int:
 
             if sig == PNG_SIG:
                 root = parse_png(path)
+            elif sig[:2] == JPEG_SOI:
+                root = parse_jpeg(path)
             elif is_bmff(path):
                 root = parse_bmff(path, max_depth=args.max_depth)
             else:
