@@ -4,6 +4,40 @@ PNG/AVIF/HEIF/JPEGの内部構造（チャンク/ボックス/セグメント）
 画像メタデータ（tEXt/EXIF/XMPなど）も読める範囲で表示し、構造の理解や比較に使えます。
 Python標準ライブラリのみで動作します。
 
+## 出力例
+
+PNG:
+```
+└─ PNG  off=0  size=123456  data=123456
+   ├─ IHDR  off=8  size=25  data=13  [C/unsafe]
+   ├─ tEXt  off=33  size=120  data=108  [A/safe]  text:parameters=...
+   ├─ IDAT  off=... 
+   └─ IEND  off=...  size=12  data=0  [C/unsafe]
+```
+
+AVIF:
+```
+└─ BMFF  off=0  size=78901  data=78901
+   ├─ ftyp  off=0  size=32  data=24
+   ├─ meta  off=32  size=300  data=288  fullbox(v=0,flags=0)
+   └─ mdat  off=... 
+
+Item payloads (from iloc)
+------------------------------
+item_id=2  type=exif  off=...  len=...
+  user_comment=...
+```
+
+JPEG:
+```
+└─ JPEG  off=0  size=456789  data=456789
+   ├─ APP1  off=2  size=...  data=...  exif_user_comment=...
+   ├─ DQT  off=...  size=...
+   ├─ SOF0 off=...  size=...
+   ├─ SOS  off=...  size=...
+   └─ EOI  off=...  size=2  data=0
+```
+
 ## 使い方
 
 1. `input` フォルダに解析したいファイル（`.png` / `.avif` / `.heic` / `.jpg` / `.jpeg`）を配置します。
