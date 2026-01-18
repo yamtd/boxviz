@@ -599,7 +599,9 @@ def main() -> int:
             if items:
                 tree_text += render_item_payloads(items)
             print(tree_text)
-            tree_path = output_dir / f"{path.stem}.txt"
+            suffix = path.suffix.lower().lstrip(".")
+            name_suffix = f"_{suffix}" if suffix else ""
+            tree_path = output_dir / f"{path.stem}{name_suffix}.txt"
             tree_path.write_text(tree_text, encoding="utf-8-sig")
             print(f"Wrote tree: {tree_path}")
 
