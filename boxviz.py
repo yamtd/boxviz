@@ -27,9 +27,11 @@ def hexdump_preview(b: bytes, limit: int = 32) -> str:
     b = b[:limit]
     return " ".join(f"{x:02x}" for x in b) + (" ..." if len(b) == limit else "")
 
-def safe_text_preview(s: str, limit: int = 80) -> str:
+def safe_text_preview(s: str, limit: Optional[int] = None) -> str:
     s = s.replace("\r\n", "\n").replace("\r", "\n")
     s = "".join(ch if ch.isprintable() else "�" for ch in s)
+    if limit is None:
+        return s
     return s[:limit] + ("…" if len(s) > limit else "")
 
 @dataclass
@@ -70,7 +72,7 @@ def png_chunk_flags(chunk_type: bytes) -> Dict[str, bool]:
         "safe_to_copy": is_lower(d),
     }
 
-def parse_png(path: Path, text_preview_limit: int = 80) -> Node:
+def parse_png(path: Path, text_preview_limit: Optional[int] = None) -> Node:
     with path.open("rb") as f:
         sig = f.read(8)
         if sig != PNG_SIG:
@@ -152,6 +154,11 @@ def read_u32(f: BinaryIO) -> int:
 def read_u64(f: BinaryIO) -> int:
     return struct.unpack(">Q", read_exact(f, 8))[0]
 
+def read_uint(f: BinaryIO, n: int) -> int:
+    if n <= 0:
+        return 0
+    return int.from_bytes(read_exact(f, n), "big")
+
 def parse_bmff_boxes(f: BinaryIO, start: int, end: int, depth: int, max_depth: int) -> List[Node]:
     nodes: List[Node] = []
     pos = start
@@ -203,8 +210,68 @@ def parse_bmff_boxes(f: BinaryIO, start: int, end: int, depth: int, max_depth: i
             info["fullbox"] = {"version": version, "flags": flags}
             payload_start += 4
 
+        # iinf has entry_count before child boxes; skip it to avoid misaligned types.
+        if btype == b"iinf" and depth < max_depth:
+            version = 0
+            fb = info.get("fullbox")
+            if isinstance(fb, dict) and isinstance(fb.get("version"), int):
+                version = fb["version"]
+            count_size = 2 if version == 0 else 4
+            if payload_end - payload_start >= count_size:
+                f.seek(payload_start)
+                entry_count = int.from_bytes(read_exact(f, count_size), "big")
+                info["entry_count"] = entry_count
+                children = parse_bmff_boxes(
+                    f, payload_start + count_size, payload_end, depth + 1, max_depth
+                )
+        elif btype == b"iloc":
+            try:
+                f.seek(payload_start)
+                size_byte = read_exact(f, 1)[0]
+                offset_size = (size_byte >> 4) & 0x0F
+                length_size = size_byte & 0x0F
+                size_byte2 = read_exact(f, 1)[0]
+                base_offset_size = (size_byte2 >> 4) & 0x0F
+                index_size = size_byte2 & 0x0F
+
+                version = 0
+                fb = info.get("fullbox")
+                if isinstance(fb, dict) and isinstance(fb.get("version"), int):
+                    version = fb["version"]
+
+                item_count = read_uint(f, 4 if version == 2 else 2)
+                items = []
+                for _ in range(item_count):
+                    item_id = read_uint(f, 4 if version == 2 else 2)
+                    if version in (1, 2):
+                        read_uint(f, 2)  # construction_method (ignored)
+                    data_reference_index = read_uint(f, 2)
+                    base_offset = read_uint(f, base_offset_size)
+                    extent_count = read_uint(f, 2)
+                    extents = []
+                    for _ in range(extent_count):
+                        if version in (1, 2) and index_size > 0:
+                            read_uint(f, index_size)  # extent_index (ignored)
+                        extent_offset = read_uint(f, offset_size)
+                        extent_length = read_uint(f, length_size)
+                        extents.append(
+                            {
+                                "offset": base_offset + extent_offset,
+                                "length": extent_length,
+                            }
+                        )
+                    items.append(
+                        {
+                            "item_id": item_id,
+                            "data_reference_index": data_reference_index,
+                            "extents": extents,
+                        }
+                    )
+                info["items"] = items
+            except Exception as exc:
+                info["warning"] = f"iloc parse failed: {exc}"
         # Recurse if container
-        if btype in CONTAINER_BOXES and depth < max_depth:
+        elif btype in CONTAINER_BOXES and depth < max_depth:
             children = parse_bmff_boxes(f, payload_start, payload_end, depth + 1, max_depth)
 
         node = Node(
@@ -262,12 +329,203 @@ def render_tree(node: Node, indent: str = "", is_last: bool = True) -> str:
         fb = node.info.get("fullbox")
         if isinstance(fb, dict):
             extra = f"  fullbox(v={fb.get('version')},flags={fb.get('flags')})"
+        if node.type == "iloc":
+            items = node.info.get("items")
+            if isinstance(items, list):
+                extra += f"  items={len(items)}"
 
     out = line_prefix + label + extra + "\n"
 
     child_indent = indent + ("   " if is_last else "│  ")
     for i, ch in enumerate(node.children):
         out += render_tree(ch, child_indent, i == (len(node.children) - 1))
+    return out
+
+def detect_payload_type(data: bytes) -> Optional[str]:
+    if data.startswith(b"Exif\x00\x00"):
+        return "exif"
+    if len(data) >= 10 and data[4:10] == b"Exif\x00\x00":
+        return "exif"
+    if data.startswith(b"<?xpacket") or data.startswith(b"<x:xmpmeta"):
+        return "xmp"
+    return None
+
+def read_u16_endian(b: bytes, offset: int, endian: str) -> int:
+    return int.from_bytes(b[offset:offset + 2], endian)
+
+def read_u32_endian(b: bytes, offset: int, endian: str) -> int:
+    return int.from_bytes(b[offset:offset + 4], endian)
+
+def decode_exif_user_comment(exif_bytes: bytes) -> Optional[str]:
+    if not exif_bytes.startswith(b"Exif\x00\x00") or len(exif_bytes) < 14:
+        return None
+    tiff_start = 6
+    endian_tag = exif_bytes[tiff_start:tiff_start + 2]
+    if endian_tag == b"II":
+        endian = "little"
+    elif endian_tag == b"MM":
+        endian = "big"
+    else:
+        return None
+    if read_u16_endian(exif_bytes, tiff_start + 2, endian) != 0x2A:
+        return None
+    ifd0_offset = read_u32_endian(exif_bytes, tiff_start + 4, endian)
+    if ifd0_offset <= 0:
+        return None
+    ifd0_offset += tiff_start
+    if ifd0_offset + 2 > len(exif_bytes):
+        return None
+    entry_count = read_u16_endian(exif_bytes, ifd0_offset, endian)
+    cursor = ifd0_offset + 2
+
+    exif_ifd_offset = None
+    for _ in range(entry_count):
+        if cursor + 12 > len(exif_bytes):
+            return None
+        tag = read_u16_endian(exif_bytes, cursor, endian)
+        if tag == 0x8769:
+            exif_ifd_offset = read_u32_endian(exif_bytes, cursor + 8, endian)
+            break
+        cursor += 12
+
+    if exif_ifd_offset is None:
+        return None
+    exif_ifd_offset += tiff_start
+    if exif_ifd_offset + 2 > len(exif_bytes):
+        return None
+    exif_count = read_u16_endian(exif_bytes, exif_ifd_offset, endian)
+    cursor = exif_ifd_offset + 2
+    for _ in range(exif_count):
+        if cursor + 12 > len(exif_bytes):
+            return None
+        tag = read_u16_endian(exif_bytes, cursor, endian)
+        if tag == 0x9286:  # UserComment
+            data_type = read_u16_endian(exif_bytes, cursor + 2, endian)
+            count = read_u32_endian(exif_bytes, cursor + 4, endian)
+            value_or_offset = exif_bytes[cursor + 8:cursor + 12]
+            if data_type != 7 or count == 0:
+                return None
+            if count <= 4:
+                data = value_or_offset[:count]
+            else:
+                value_offset = read_u32_endian(exif_bytes, cursor + 8, endian)
+                value_offset += tiff_start
+                if value_offset + count > len(exif_bytes):
+                    return None
+                data = exif_bytes[value_offset:value_offset + count]
+            prefix = data[:8]
+            body = data[8:]
+            if prefix.startswith(b"UNICODE"):
+                if body.startswith(b"\xff\xfe") or body.startswith(b"\xfe\xff"):
+                    try:
+                        return body.decode("utf-16", errors="ignore").rstrip("\x00")
+                    except Exception:
+                        return None
+                candidates = []
+                for enc in ("utf-16le", "utf-16be"):
+                    try:
+                        decoded = body.decode(enc, errors="ignore").rstrip("\x00")
+                        candidates.append(decoded)
+                    except Exception:
+                        continue
+                if not candidates:
+                    return None
+                def score_text(text: str) -> float:
+                    if not text:
+                        return 0.0
+                    printable = sum(1 for ch in text if ch.isprintable())
+                    ascii_like = sum(1 for ch in text if ch.isascii() and ch.isprintable())
+                    return (printable + ascii_like * 0.5) / max(len(text), 1)
+                return max(candidates, key=score_text)
+            if prefix.startswith(b"ASCII"):
+                return body.decode("ascii", errors="ignore").rstrip("\x00")
+            if prefix.startswith(b"JIS"):
+                return body.decode("shift_jis", errors="ignore").rstrip("\x00")
+            return body.decode("utf-8", errors="ignore").rstrip("\x00")
+        cursor += 12
+    return None
+
+def collect_iloc_items(node: Node) -> List[dict]:
+    items: List[dict] = []
+    if node.kind == "bmff_box" and node.type == "iloc":
+        node_items = node.info.get("items")
+        if isinstance(node_items, list):
+            items.extend(node_items)
+    for ch in node.children:
+        items.extend(collect_iloc_items(ch))
+    return items
+
+def annotate_iloc_items(path: Path, root: Node, preview_len: int = 32) -> List[dict]:
+    items = collect_iloc_items(root)
+    if not items:
+        return []
+    size = os.path.getsize(path)
+    with path.open("rb") as f:
+        for item in items:
+            extents = item.get("extents") if isinstance(item, dict) else None
+            if not extents:
+                continue
+            first = extents[0]
+            offset = first.get("offset")
+            length = first.get("length")
+            if not isinstance(offset, int) or not isinstance(length, int):
+                continue
+            if offset < 0 or length <= 0 or offset + length > size:
+                item["preview"] = {"warning": "invalid extent range"}
+                continue
+            f.seek(offset)
+            data = read_exact(f, min(preview_len, length))
+            detected = detect_payload_type(data)
+            preview = {
+                "offset": offset,
+                "length": length,
+                "detected": detected,
+                "preview_hex": hexdump_preview(data, limit=preview_len),
+            }
+            if detected == "exif" and len(data) >= 10 and data[4:10] == b"Exif\x00\x00":
+                preview["header_skip"] = 4
+                preview["payload_preview_hex"] = hexdump_preview(data[4:], limit=preview_len)
+            if detected == "exif":
+                exif_full = data
+                if length > len(data) and length <= 256 * 1024:
+                    f.seek(offset)
+                    exif_full = read_exact(f, length)
+                exif_data = (
+                    exif_full[4:]
+                    if len(exif_full) >= 10 and exif_full[4:10] == b"Exif\x00\x00"
+                    else exif_full
+                )
+                user_comment = decode_exif_user_comment(exif_data)
+                if user_comment:
+                    preview["user_comment"] = safe_text_preview(user_comment, None)
+            if detected == "xmp":
+                try:
+                    preview["preview_text"] = safe_text_preview(data.decode("utf-8", errors="ignore"), None)
+                except Exception:
+                    pass
+            item["preview"] = preview
+    return items
+
+def render_item_payloads(items: List[dict]) -> str:
+    if not items:
+        return ""
+    out = "\nItem payloads (from iloc)\n"
+    out += "-" * 30 + "\n"
+    for item in items:
+        item_id = item.get("item_id")
+        preview = item.get("preview") if isinstance(item, dict) else None
+        if not isinstance(preview, dict):
+            continue
+        detected = preview.get("detected") or "unknown"
+        out += f"item_id={item_id}  type={detected}  off={preview.get('offset')}  len={preview.get('length')}\n"
+        if preview.get("user_comment"):
+            out += f"  user_comment={preview.get('user_comment')}\n"
+        elif preview.get("preview_text"):
+            out += f"  text={preview.get('preview_text')}\n"
+        elif preview.get("payload_preview_hex"):
+            out += f"  hex={preview.get('payload_preview_hex')}\n"
+        else:
+            out += f"  hex={preview.get('preview_hex')}\n"
     return out
 
 def to_json(node: Node) -> dict:
@@ -281,6 +539,8 @@ def main() -> int:
     ap.add_argument("--max-depth", type=int, default=3, help="Max recursion depth for BMFF containers (default: 3)")
     ap.add_argument("--output-dir", type=Path, default=Path("output"), help="Output folder for tree text (default: ./output)")
     ap.add_argument("--json", type=Path, help="Write parsed structure as JSON (file or directory)")
+    ap.add_argument("--dump-items", action="store_true", help="Dump iloc item payload previews")
+    ap.add_argument("--item-preview", type=int, default=32, help="Preview bytes for item dump (default: 32)")
     args = ap.parse_args()
 
     input_dir: Path = args.input_dir
@@ -331,7 +591,13 @@ def main() -> int:
                 exit_code = 2
                 continue
 
+            items = []
+            if args.dump_items and root.kind == "bmff":
+                items = annotate_iloc_items(path, root, preview_len=args.item_preview)
+
             tree_text = render_tree(root, indent="", is_last=True)
+            if items:
+                tree_text += render_item_payloads(items)
             print(tree_text)
             tree_path = output_dir / f"{path.stem}.txt"
             tree_path.write_text(tree_text, encoding="utf-8-sig")
